@@ -51,9 +51,35 @@ export function capToolItemForStorage(item: OrchestrationV2TurnItem): Orchestrat
       const input = keepEnds(item.input, MAX_STORED_TEXT_LENGTH);
       const output =
         item.output === undefined ? undefined : keepEnds(item.output, MAX_STORED_TEXT_LENGTH);
-      return input === item.input && output === item.output
+      const clipped = input !== item.input || output !== item.output;
+      const terminal = item.status === "completed" || item.status === "failed";
+      // Storage can revoke an adapter's attestation, but cannot create one:
+      // several adapters normalize a preview before the storage cap is applied.
+      const retainedCommandComplete =
+        clipped ||
+        item.retainedCommandComplete === false ||
+        item.savedOutputPath !== undefined ||
+        item.outputOmitted === true ||
+        (item.retainedCommandComplete === true && (!terminal || output === undefined))
+          ? false
+          : item.retainedCommandComplete;
+      // Preserve the provider's failure classification before bounding its text.
+      const outputIndicatesFailure =
+        item.outputIndicatesFailure === true ||
+        (item.exitCode === undefined && commandIndicatesFailure(item))
+          ? true
+          : item.outputIndicatesFailure;
+      return !clipped &&
+        retainedCommandComplete === item.retainedCommandComplete &&
+        outputIndicatesFailure === item.outputIndicatesFailure
         ? item
-        : { ...item, input, ...(output === undefined ? {} : { output }) };
+        : {
+            ...item,
+            input,
+            ...(output === undefined ? {} : { output }),
+            ...(retainedCommandComplete === undefined ? {} : { retainedCommandComplete }),
+            ...(outputIndicatesFailure === undefined ? {} : { outputIndicatesFailure }),
+          };
     }
     case "dynamic_tool": {
       // An MCP app's frame receives its call's exact arguments and result.
@@ -71,12 +97,17 @@ export function capToolItemForStorage(item: OrchestrationV2TurnItem): Orchestrat
 export function expireToolItemOutput(item: ToolItem): ToolItem {
   if (item.type === "command_execution") {
     const limited = limitCommandOutput(item);
+    const input = keepEnds(item.input, MAX_EXPIRED_INPUT_LENGTH);
+    const clipped =
+      (limited.type === "command_execution" && limited.output !== item.output) ||
+      input !== item.input;
     return {
       ...item,
       ...(limited.type === "command_execution" && limited.output !== undefined
         ? { output: limited.output }
         : {}),
-      input: keepEnds(item.input, MAX_EXPIRED_INPUT_LENGTH),
+      input,
+      ...(clipped ? { retainedCommandComplete: false } : {}),
       ...(item.exitCode === undefined && commandIndicatesFailure(item)
         ? { outputIndicatesFailure: true }
         : {}),

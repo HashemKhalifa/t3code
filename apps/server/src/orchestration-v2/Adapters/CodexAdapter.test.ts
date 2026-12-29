@@ -4,6 +4,7 @@ import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { recordCodexSteers } from "./CodexSteerReceipts.ts";
+import { capToolItemForStorage } from "../toolItemStorage.ts";
 import {
   makeProviderTextDeltaCoalescer,
   type ProviderTextDeltaUpdate,
@@ -6093,6 +6094,86 @@ describe("CodexAdapter retries, failure classification, reasoning & media", () =
 
 describe("CodexAdapter background commands, Stop containment & MCP apps", () => {
   const BG_COMMAND = "sleep 20 && echo CODEX_BG_WAKE_DONE";
+
+  it.effect("attests only final native command aggregates as complete", () =>
+    Effect.gen(function* () {
+      const { harness, thread } = yield* openCodexHarness({
+        scenario: "native-command-evidence",
+        client: {
+          onTurnStart: ({ threadId, turnId, controller }) =>
+            Effect.gen(function* () {
+              yield* controller.emitCommand({
+                threadId,
+                turnId,
+                id: "proof",
+                command: "cat guide",
+                status: "inProgress",
+                aggregatedOutput: "partial",
+              });
+              yield* controller.emitCommand({
+                threadId,
+                turnId,
+                id: "proof",
+                command: "cat guide",
+                status: "completed",
+                aggregatedOutput: "complete guide\n",
+                exitCode: 0,
+              });
+              yield* controller.emitCommand({
+                threadId,
+                turnId,
+                id: "empty",
+                command: "true",
+                status: "completed",
+                aggregatedOutput: "",
+                exitCode: 0,
+              });
+              yield* controller.emitCommand({
+                threadId,
+                turnId,
+                id: "missing",
+                command: "cat guide",
+                status: "completed",
+                aggregatedOutput: null,
+                exitCode: 0,
+              });
+              yield* controller.emitCommand({
+                threadId,
+                turnId,
+                id: "error",
+                command: "false",
+                status: "failed",
+                aggregatedOutput: "error",
+                exitCode: 7,
+              });
+              yield* controller.completeTurn({ threadId, turnId, status: "completed" });
+            }),
+        },
+      });
+      yield* thread.turn("Read exact command outputs.");
+      const commands = harness.eventsOf("turn_item.updated").flatMap(({ turnItem }) => {
+        if (turnItem.type !== "command_execution") return [];
+        const stored = capToolItemForStorage(turnItem);
+        assert.ok(stored.type === "command_execution");
+        return [
+          [
+            turnItem.status,
+            turnItem.retainedCommandComplete,
+            stored.retainedCommandComplete,
+            stored.output,
+            stored.exitCode,
+          ],
+        ];
+      });
+      assert.deepEqual(commands, [
+        ["running", undefined, undefined, "partial", undefined],
+        ["completed", true, true, "complete guide\n", 0],
+        ["completed", true, true, "", 0],
+        ["completed", undefined, undefined, undefined, 0],
+        ["failed", true, true, "error", 7],
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
 
   it.effect("marks a background command with completionWake and wakes when it finishes", () =>
     Effect.gen(function* () {

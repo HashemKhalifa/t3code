@@ -5633,6 +5633,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         )(function* (
           context: ActiveCodexTurnContext,
           item: Extract<CodexSchema.V2ThreadItem, { type: "commandExecution" }>,
+          nativeCompletion = false,
         ) {
           const updatedAt = yield* DateTime.now;
           const status = codexItemStatus(item.status);
@@ -5689,6 +5690,14 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             type: "command_execution",
             input: item.command,
             ...(output === null || output === undefined ? {} : { output }),
+            // Only item/completed carries the native final stdout/stderr aggregate.
+            // A live delta, interrupted tool or synthesized output is not that evidence.
+            ...(nativeCompletion &&
+            (item.status === "completed" || item.status === "failed") &&
+            typeof item.aggregatedOutput === "string" &&
+            output === item.aggregatedOutput
+              ? { retainedCommandComplete: true }
+              : {}),
             ...(item.exitCode === null || item.exitCode === undefined
               ? {}
               : { exitCode: item.exitCode }),
@@ -7426,7 +7435,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   return [true, updated] as const;
                 },
               );
-              const artifacts = yield* buildCommandExecutionArtifacts(context, payload.item);
+              const artifacts = yield* buildCommandExecutionArtifacts(context, payload.item, true);
               const item = payload.item;
               // Untracking can let an update close this dispatch fiber. Hand the wake to
               // the server queue before accepting an interruption.

@@ -2512,6 +2512,8 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       /** Set on the wire when output was withheld; fetch it with getTurnItem. */
       outputOmitted: Schema.optional(Schema.Boolean),
       outputIndicatesFailure: Schema.optional(Schema.Boolean),
+      /** Adapter attests native final input/output are complete; retention may revoke. Absent if unproved. */
+      retainedCommandComplete: Schema.optional(Schema.Boolean),
       exitCode: Schema.optional(Schema.Int),
       /** Set when the command is a monitor, so background work lists it as a monitor. */
       monitor: Schema.optional(Schema.Boolean),

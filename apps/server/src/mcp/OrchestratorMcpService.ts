@@ -1,3 +1,5 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Synchronous digest binds the exact exported UTF-8 bytes before pagination.
+import * as NodeCrypto from "node:crypto";
 import { conversationEvidenceText } from "@t3tools/provider-core/server/conversationEvidence";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
@@ -1661,14 +1663,55 @@ function prepareTimelineItem(input: {
           hasOutput: item.output !== undefined,
         }
       : undefined;
-  return { input, text, offset, description, command };
+  const commandOutcome =
+    item.type === "command_execution" &&
+    text !== null &&
+    command !== undefined &&
+    (item.exitCode !== undefined ||
+      item.outputIndicatesFailure !== undefined ||
+      item.retainedCommandComplete !== undefined)
+      ? (() => {
+          const whole = commandPage(command, text, 0, text.length);
+          const outputComplete =
+            item.savedOutputPath !== undefined ||
+            item.outputOmitted === true ||
+            item.output === undefined ||
+            input.pastedTextSources !== ""
+              ? false
+              : (item.retainedCommandComplete ?? null);
+          const outputIndicatesFailure = item.outputIndicatesFailure === true;
+          const failed =
+            item.status === "failed" ||
+            (item.exitCode !== undefined && item.exitCode !== 0) ||
+            outputIndicatesFailure;
+          const outcome = failed
+            ? "failure"
+            : item.status === "completed" && item.exitCode === 0 && outputComplete === true
+              ? "success"
+              : "unknown";
+          return {
+            outcome,
+            exitCode: item.exitCode ?? null,
+            outputIndicatesFailure,
+            outputComplete,
+            commandInputSha256: NodeCrypto.createHash("sha256")
+              .update(whole.commandInput)
+              .digest("hex"),
+            commandOutputSha256:
+              whole.commandOutput === undefined
+                ? null
+                : NodeCrypto.createHash("sha256").update(whole.commandOutput).digest("hex"),
+          } satisfies NonNullable<OrchestratorMcpThreadTimelineItem["commandOutcome"]>;
+        })()
+      : undefined;
+  return { input, text, offset, description, command, commandOutcome };
 }
 
 function timelineItem(
   source: ReturnType<typeof prepareTimelineItem>,
   maxChars = source.input.maxChars,
 ): OrchestratorMcpThreadTimelineItem {
-  const { input, text, offset, description, command } = source;
+  const { input, text, offset, description, command, commandOutcome } = source;
   const end = textPageEnd(text, offset, maxChars);
   const textTruncated = text !== null && text.length > end;
   const operation =
@@ -1709,6 +1752,7 @@ function timelineItem(
       : {}),
     text: text === null ? null : text.slice(offset, end),
     ...(command !== undefined && text !== null ? commandPage(command, text, offset, end) : {}),
+    ...(commandOutcome === undefined ? {} : { commandOutcome }),
     textTruncated,
     ...(textTruncated ? { nextTextOffset: end } : {}),
     updatedAt: DateTime.formatIso(input.row.item.updatedAt),

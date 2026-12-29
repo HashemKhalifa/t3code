@@ -727,6 +727,17 @@ export const OrchestratorMcpThreadTimelineItem = Schema.Struct({
   /** Redacted command fragments covered by this text page, without the prompt or separator. */
   commandInput: Schema.optional(Schema.String),
   commandOutput: Schema.optional(Schema.String),
+  /** Native command evidence for this exact stored item, repeated across its text pages. */
+  commandOutcome: Schema.optional(
+    Schema.Struct({
+      outcome: Schema.Literals(["success", "failure", "unknown"]),
+      exitCode: Schema.NullOr(Schema.Int),
+      outputIndicatesFailure: Schema.Boolean,
+      outputComplete: Schema.NullOr(Schema.Boolean),
+      commandInputSha256: Schema.String,
+      commandOutputSha256: Schema.NullOr(Schema.String),
+    }),
+  ),
   textTruncated: Schema.Boolean,
   nextTextOffset: Schema.optional(Schema.NullOr(NonNegativeInt)),
   updatedAt: IsoDateTime,

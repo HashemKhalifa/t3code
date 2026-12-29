@@ -314,7 +314,7 @@ export function limitCommandOutput(item: OrchestrationV2TurnItem): Orchestration
   if (item.type !== "command_execution" || item.output === undefined) return item;
   if (item.output.length <= HANDOFF_COMMAND_OUTPUT_CHARS) return item;
   const tail = item.output.slice(-HANDOFF_COMMAND_OUTPUT_CHARS).replace(/^[\uDC00-\uDFFF]/u, "");
-  return { ...item, output: `[truncated]\n${tail}` };
+  return { ...item, output: `[truncated]\n${tail}`, retainedCommandComplete: false };
 }
 
 // `selectHistory` keeps an item whole or omits it, so nothing past the byte cap is ever sent. One

@@ -1,3 +1,5 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Synchronous digest binds the exact exported UTF-8 bytes before pagination.
+import * as NodeCrypto from "node:crypto";
 import { expect, it } from "effect-rstest";
 import {
   CommandId,
@@ -199,7 +201,15 @@ function makeTimelineRow(input: {
   readonly title: string | null;
   readonly content:
     | string
-    | { readonly input: string; readonly output: string }
+    | {
+        readonly input: string;
+        readonly output: string;
+        readonly exitCode?: number;
+        readonly outputIndicatesFailure?: boolean;
+        readonly retainedCommandComplete?: boolean;
+        readonly savedOutputPath?: string | null;
+        readonly outputOmitted?: boolean;
+      }
     | { readonly messageId: MessageId; readonly text: string };
 }): OrchestrationV2ThreadProjection["visibleTurnItems"][number] {
   return {
@@ -1044,7 +1054,10 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
             runId: activeRunId,
             // Command titles can carry a whole command.
             title: position === 1 ? "標".repeat(60_000) : null,
-            content: position === 0 ? { input, output } : `${position} `.padEnd(3_000, "x"),
+            content:
+              position === 0
+                ? { input, output, exitCode: 0, retainedCommandComplete: true }
+                : `${position} `.padEnd(3_000, "x"),
           }),
         );
 
@@ -1110,6 +1123,16 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
               expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(50_000);
               const [item] = result.items;
               expect(item?.commandOutput?.isWellFormed()).toBe(true);
+              expect(item?.commandOutcome).toEqual({
+                outcome: "success",
+                exitCode: 0,
+                outputIndicatesFailure: false,
+                outputComplete: true,
+                commandInputSha256: NodeCrypto.createHash("sha256").update(redacted).digest("hex"),
+                commandOutputSha256: NodeCrypto.createHash("sha256").update(output).digest("hex"),
+              });
+              expect(item?.itemId).toBe(rows[0]!.sourceItemId);
+              expect(item?.runId).toBe(activeRunId);
               texts.push(item!.text);
               inputs.push(item!.commandInput!);
               outputs.push(item!.commandOutput ?? "");
@@ -1130,6 +1153,103 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
             maxCharsPerItem: 50_000,
           });
           expect(underHugeTitle.items[0]?.commandOutput?.length).toBeGreaterThan(1_000);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "exports native command outcome without inferring completion from identical output",
+    () =>
+      Effect.gen(function* () {
+        const currentShell = makeShell({ threadId: parentThreadId, title: "Parent" });
+        const projection = makeProjection(currentShell, {
+          runs: [makeRun({ id: activeRunId, ordinal: 1, status: "running" })],
+        });
+        const variants = [
+          { exitCode: 0, retainedCommandComplete: true },
+          { exitCode: 7, retainedCommandComplete: true },
+          { exitCode: 0, outputIndicatesFailure: true, retainedCommandComplete: true },
+          { retainedCommandComplete: true },
+          { exitCode: 0, retainedCommandComplete: false },
+          { exitCode: 0, retainedCommandComplete: true, savedOutputPath: null },
+          { exitCode: 0 },
+          {},
+        ];
+        const rows = variants.map((variant, position) =>
+          makeTimelineRow({
+            position,
+            visibility: "local",
+            sourceThreadId: parentThreadId,
+            sourceItemId: TurnItemId.make(`turn-outcome-${position}`),
+            runId: activeRunId,
+            title: null,
+            content: { input: "cat guide", output: "same output", ...variant },
+          }),
+        );
+        const layer = layerService({
+          getTimelinePage: (_threadId, options) =>
+            Effect.succeed({
+              items: rows.filter((row) => row.sourceItemId === options.itemId),
+              totalItems: rows.length,
+              hasMore: false,
+              hasEarlier: false,
+            }),
+          getThreadRecords: () => Effect.succeed(projection),
+          getProjectThreadRecords: () => Effect.succeed(projection),
+          getRunCount: () => Effect.succeed(1),
+          getThreadShell: () => Effect.succeed(currentShell),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const outcomes = [];
+          for (const row of rows) {
+            const result = yield* service.readThread(makeScope(), {
+              threadId: parentThreadId,
+              view: "activity",
+              itemId: row.sourceItemId,
+            });
+            expect(result.items).toHaveLength(1);
+            const item = result.items[0]!;
+            expect(item.itemId).toBe(row.sourceItemId);
+            expect(item.runId).toBe(activeRunId);
+            expect(item.commandOutput).toBe("same output");
+            const wire = yield* encodeThreadRead(result);
+            expect(wire.items[0]?.commandOutcome).toEqual(item.commandOutcome);
+            if (item.commandOutcome !== undefined) {
+              expect(item.commandOutcome.commandOutputSha256).toBe(
+                NodeCrypto.createHash("sha256").update("same output").digest("hex"),
+              );
+            }
+            outcomes.push(item.commandOutcome);
+          }
+          expect(outcomes.map((o) => o?.outcome)).toEqual([
+            "success",
+            "failure",
+            "failure",
+            "unknown",
+            "unknown",
+            "unknown",
+            "unknown",
+            undefined,
+          ]);
+          expect(outcomes.map((o) => o?.exitCode)).toEqual([0, 7, 0, null, 0, 0, 0, undefined]);
+          expect(outcomes.map((o) => o?.outputComplete)).toEqual([
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            null,
+            undefined,
+          ]);
+          expect(outcomes[2]?.outputIndicatesFailure).toBe(true);
+          const missing = yield* service.readThread(makeScope(), {
+            threadId: parentThreadId,
+            view: "activity",
+            itemId: TurnItemId.make("unknown-item"),
+          });
+          expect(missing.items).toEqual([]);
         }).pipe(Effect.provide(layer));
       }),
   );

@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Stop SSE test runs a loopback HTTP server.
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
+import { capToolItemForStorage } from "../toolItemStorage.ts";
 
 import { assert, describe, it } from "effect-rstest";
 import { McpServerName } from "@t3tools/contracts/agentTools";
@@ -2844,6 +2845,27 @@ describe("AcpAdapter", () => {
                 rawInput: { command: "cat probe.txt" },
                 rawOutput: { commandLine: "cat probe.txt", exitCode: 0, combinedOutput: "after\n" },
               }),
+              ...["short", "long"].map((kind) => {
+                const original =
+                  kind === "short"
+                    ? "native proof\n"
+                    : "MISSING-ORIGINAL-PREFIX\n" + "😀".repeat(5000) + "native proof\n";
+                const normalized = normalizeAntigravityToolCall({
+                  toolCallId: `native-provider-${kind}`,
+                  kind: "execute",
+                  status: "completed",
+                  data: {
+                    rawInput: { CommandLine: "cat native-guide" },
+                    rawOutput: { combinedOutput: original, exitCode: 0 },
+                  },
+                });
+                return u.done(`native-provider-${kind}`, {
+                  title: "run_command",
+                  kind: "execute",
+                  rawInput: normalized.data.rawInput,
+                  rawOutput: normalized.data.rawOutput,
+                });
+              }),
               u.done("codex-shell-streams", {
                 title: "Run npm test",
                 kind: "execute",
@@ -2935,6 +2957,29 @@ describe("AcpAdapter", () => {
       const cmds = items.flatMap((i) =>
         i.type === "command_execution" ? [[i.input, i.output]] : [],
       );
+      for (const kind of ["short", "long"]) {
+        const native = items.findLast(
+          (i) =>
+            i.type === "command_execution" &&
+            i.nativeItemRef?.nativeId?.endsWith(`native-provider-${kind}`),
+        );
+        assert.ok(native?.type === "command_execution");
+        const stored = capToolItemForStorage(native!);
+        assert.ok(stored.type === "command_execution");
+        assert.equal(stored.exitCode, 0);
+        assert.equal(
+          stored.retainedCommandComplete,
+          undefined,
+          "ACP has no authoritative completeness receipt",
+        );
+        if (kind === "short") {
+          assert.equal(stored.output, "native proof\n");
+        } else {
+          assert.ok(stored.output?.startsWith("[Earlier output truncated]"));
+          assert.ok(stored.output?.endsWith("native proof\n"));
+          assert.notInclude(stored.output ?? "", "MISSING-ORIGINAL-PREFIX");
+        }
+      }
       assert.deepInclude(cmds, ["false", "boom: permission denied"]);
       assert.deepInclude(cmds, ["printf proof", "proof"]);
       assert.deepInclude(cmds, ["cat probe.txt", "after\n"]);

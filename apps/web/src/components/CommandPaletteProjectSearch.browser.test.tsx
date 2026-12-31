@@ -3,12 +3,14 @@ import "../index.css";
 import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2SearchThreadInput } from "@t3tools/contracts/orchestrationV2";
-import type { ProjectCodeQueryResult } from "@t3tools/contracts/projectCode";
+import type { ProjectCodeQueryInput, ProjectCodeQueryResult } from "@t3tools/contracts/projectCode";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useRouterState } from "@tanstack/react-router";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
 import { expect, it, rs } from "@rstest/core";
 
 import { act, fakeTimers, render } from "../../test/render";
@@ -16,6 +18,17 @@ import { act, fakeTimers, render } from "../../test/render";
 const state = rs.hoisted(() => ({
   queries: [] as Array<{ kind: string; input: unknown }>,
   reading: false,
+  holdSymbols: false,
+  permission: null as Atom.Writable<boolean> | null,
+  progression: "none" as "none" | "complete" | "failed" | "never",
+  rounds: 0,
+  progressiveAtom: null as Atom.Atom<
+    AsyncResult.AsyncResult<ProjectCodeQueryResult, unknown>
+  > | null,
+  symbolAtoms: new Map<
+    string,
+    Atom.Writable<AsyncResult.AsyncResult<ProjectCodeQueryResult, unknown>>
+  >(),
 }));
 
 rs.mock(import("../state/server"), () => {
@@ -141,15 +154,41 @@ rs.mock(
     ({
       projectCode: {
         paletteSearch: Object.assign(
-          (target: { input: unknown }) => {
+          (target: { input: ProjectCodeQueryInput }) => {
+            if (target.input.query.operation !== "search")
+              throw new Error("expected palette search");
+            const text = target.input.query.text;
+            if (state.progression !== "none") {
+              if (state.progressiveAtom) return state.progressiveAtom;
+              state.queries.push({ kind: "symbols", input: target.input });
+              state.progressiveAtom = Atom.make(() => {
+                const round = ++state.rounds;
+                const partial = AsyncResult.success({ ...codeResult, index: readingIndex });
+                if (round === 1 || state.progression === "never") return partial;
+                if (state.progression === "failed") {
+                  return AsyncResult.failureWithPrevious(
+                    Cause.fail(new Error("follow-up failed")),
+                    { previous: Option.some(partial) },
+                  );
+                }
+                return AsyncResult.success(codeResult);
+              });
+              return state.progressiveAtom;
+            }
+            const existing = state.symbolAtoms.get(text);
+            if (existing) return existing;
             state.queries.push({ kind: "symbols", input: target.input });
-            return Atom.make(
-              state.reading
-                ? AsyncResult.success({ ...codeResult, index: readingIndex }, { waiting: true })
-                : AsyncResult.success(codeResult),
+            const atom = Atom.make<AsyncResult.AsyncResult<ProjectCodeQueryResult, unknown>>(
+              state.holdSymbols
+                ? AsyncResult.initial(true)
+                : state.reading
+                  ? AsyncResult.success({ ...codeResult, index: readingIndex }, { waiting: true })
+                  : AsyncResult.success(codeResult),
             );
+            state.symbolAtoms.set(text, atom);
+            return atom;
           },
-          { permissionAtom: () => Atom.make(true) },
+          { permissionAtom: () => (state.permission ??= Atom.make(true)) },
         ),
       },
     }) as never,
@@ -204,6 +243,12 @@ function ThreadFindView(props: { readonly threadId: ThreadId }) {
 function setup() {
   state.queries.length = 0;
   state.reading = false;
+  state.holdSymbols = false;
+  state.permission = null;
+  state.progression = "none";
+  state.rounds = 0;
+  state.progressiveAtom = null;
+  state.symbolAtoms.clear();
   useRightPanelStore.setState({ byThreadKey: {} });
   return { registry: AtomRegistry.make(), setOpen: rs.fn() };
 }
@@ -309,4 +354,90 @@ it("dispatches current symbols within one typing frame without starting conversa
   });
   await act(() => rs.advanceTimersByTimeAsync(234));
   expect(state.queries.filter(({ kind }) => kind === "conversations")).toHaveLength(1);
+});
+
+it("coalesces paced typing while a symbol lookup is unanswered and never displays the old reply", async () => {
+  const { registry, setOpen } = setup();
+  state.holdSymbols = true;
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <OpenProjectSearchPalette target={target} setOpen={setOpen} />
+    </RegistryContext.Provider>,
+    { router: "/env/thread-a" },
+  );
+  using _timers = fakeTimers();
+  await screen.getByRole("combobox").fill("re");
+  await act(() => rs.advanceTimersByTimeAsync(16));
+  const older = state.symbolAtoms.get("re");
+  if (!older) throw new Error("the first valid symbol search did not start");
+  for (const [text, pause] of [
+    ["ref", 40],
+    ["refr", 60],
+    ["refresh", 80],
+    ["refresh token", 40],
+  ] as const) {
+    await screen.getByRole("combobox").fill(text);
+    await act(() => rs.advanceTimersByTimeAsync(pause));
+  }
+  expect([...state.symbolAtoms.keys()]).toEqual(["re"]);
+  await act(() => registry.set(older, AsyncResult.success({ ...codeResult, index: readingIndex })));
+  expect([...state.symbolAtoms.keys()]).toEqual(["re", "refresh token"]);
+  expect(within(screen.container).queryByText("function · src/auth.ts:42")).toBeNull();
+  const current = state.symbolAtoms.get("refresh token");
+  if (!current) throw new Error("the newest search did not start after the previous reply");
+  await act(() => registry.set(current, AsyncResult.success(codeResult)));
+  expect(within(screen.container).getByText("function · src/auth.ts:42")).toBeTruthy();
+  expect(state.queries.filter(({ kind }) => kind === "symbols")).toHaveLength(2);
+});
+
+for (const [progression, rounds] of [
+  ["complete", 2],
+  ["failed", 2],
+  ["never", 12],
+] as const) {
+  it(`continues only the current provisional search (${progression})`, async () => {
+    const { registry, setOpen } = setup();
+    state.progression = progression;
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <OpenProjectSearchPalette target={target} setOpen={setOpen} />
+      </RegistryContext.Provider>,
+      { router: "/env/thread-a" },
+    );
+    using _timers = fakeTimers();
+    await screen.getByRole("combobox").fill("refresh token");
+    await act(() => rs.advanceTimersByTimeAsync(16));
+    expect(state.rounds).toBe(rounds);
+    expect(within(screen.container).getByText("function · src/auth.ts:42")).toBeTruthy();
+    const note = within(screen.container).queryByText(
+      "Still reading this checkout. More matches may appear.",
+    );
+    expect(note !== null).toBe(progression !== "complete");
+  });
+}
+
+it("withdraws the active palette search when filesystem access is lost", async () => {
+  const { registry, setOpen } = setup();
+  state.holdSymbols = true;
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <OpenProjectSearchPalette target={target} setOpen={setOpen} />
+    </RegistryContext.Provider>,
+    { router: "/env/thread-a" },
+  );
+  using _timers = fakeTimers();
+  await screen.getByRole("combobox").fill("refresh token");
+  await act(() => rs.advanceTimersByTimeAsync(16));
+  const old = state.symbolAtoms.get("refresh token");
+  const permission = state.permission;
+  if (!old || !permission) throw new Error("expected an admitted query");
+  await act(() => registry.set(permission, false));
+  await act(() => registry.set(old, AsyncResult.success(codeResult)));
+  expect(within(screen.container).queryByText("function · src/auth.ts:42")).toBeNull();
+  await screen.getByRole("combobox").fill("replacement");
+  await act(() => rs.advanceTimersByTimeAsync(16));
+  expect([...state.symbolAtoms.keys()]).toEqual(["refresh token"]);
+  await act(() => registry.set(permission, true));
+  expect([...state.symbolAtoms.keys()]).toEqual(["refresh token", "replacement"]);
+  expect(within(screen.container).queryByText("function · src/auth.ts:42")).toBeNull();
 });

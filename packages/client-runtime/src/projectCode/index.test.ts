@@ -288,6 +288,34 @@ describe("project code atoms", () => {
     ),
   );
 
+  it.effect(
+    "returns one palette search round so the newest input can decide whether to continue",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { atoms, registry, requests } = yield* setup(true, undefined, undefined, [
+            "indexing",
+            "partial",
+          ]);
+          const sessionAtom = sessions(target.environmentId);
+          const releaseSession = registry.mount(sessionAtom);
+          yield* Effect.addFinalizer(() => Effect.sync(releaseSession));
+          registry.set(sessionAtom, AsyncResult.success(session([AuthFilesystemReadScope])));
+          const search = atoms.paletteSearch({
+            environmentId: target.environmentId,
+            input: { projectId: input.projectId, query: { operation: "search", text: "needle" } },
+          });
+          const first = yield* AtomRegistry.getResult(registry, search, { suspendOnWaiting: true });
+          expect(first.index?.state).toBe("indexing");
+          expect(requests).toHaveLength(1);
+          registry.refresh(search);
+          const next = yield* AtomRegistry.getResult(registry, search, { suspendOnWaiting: true });
+          expect(next.index?.state).toBe("partial");
+          expect(requests).toHaveLength(2);
+        }),
+      ),
+  );
+
   it.effect("stops reading on for a search once a newer one starts", () =>
     Effect.scoped(
       Effect.gen(function* () {

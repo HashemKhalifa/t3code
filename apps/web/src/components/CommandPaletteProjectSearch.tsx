@@ -2,11 +2,11 @@ import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { codeIndexLabels } from "@t3tools/client-runtime/projectCode";
+import { codeIndexLabels, MAX_SEARCH_ROUNDS } from "@t3tools/client-runtime/projectCode";
 import type { ProjectCodeError } from "@t3tools/contracts/projectCode";
 import { useNavigate } from "@tanstack/react-router";
 import { BracesIcon, MessageSquareIcon, NetworkIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { msg, T, useMessages } from "gt-react";
 
 import { useHandleNewThread } from "~/hooks/useHandleNewThread";
@@ -193,19 +193,61 @@ function useSymbolGroups(target: ProjectSearchTarget, query: string | null): Sym
   const canQuery = useAtomValue(projectCode.paletteSearch.permissionAtom(target.environmentId));
   const openExplorer = useOpenCodeExplorer();
   const available = config?.environment.capabilities.projectCode === true;
+  const scope = JSON.stringify([target.environmentId, target.projectId, target.serverThreadId]);
+  const [request, setRequest] = useState<{ scope: string; text: string; round: number } | null>(
+    null,
+  );
+  const active = request?.scope === scope ? request : null;
+  const admitted = available && canQuery;
   const search = useEnvironmentQuery(
-    available && canQuery && query !== null
+    admitted && active !== null
       ? projectCode.paletteSearch({
           environmentId: target.environmentId,
           input: {
             projectId: target.projectId,
             ...(target.serverThreadId ? { threadId: target.serverThreadId } : {}),
-            query: { operation: "search", text: query, limit: GROUP_LIMIT },
+            query: { operation: "search", text: active.text, limit: GROUP_LIMIT },
           },
         })
       : null,
     m,
   );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keep the current RPC mounted until it answers, coalescing typing into the latest query.
+  useEffect(() => {
+    if (!admitted) {
+      if (request !== null) setRequest(null);
+      return;
+    }
+    if (active === null) {
+      if (query !== null) setRequest({ scope, text: query, round: 1 });
+      else if (request !== null) setRequest(null);
+      return;
+    }
+    // Interrupt only on close, target or permission change, not a new character. An unanswered
+    // worker must otherwise be restarted; finish this round before admitting the latest text.
+    if (search.isPending || (!search.isSuccess && search.error === null)) return;
+    if (active.text !== query) {
+      setRequest(query === null ? null : { scope, text: query, round: 1 });
+    } else if (
+      search.error === null &&
+      search.data?.index?.state === "indexing" &&
+      active.round < MAX_SEARCH_ROUNDS
+    ) {
+      setRequest({ ...active, round: active.round + 1 });
+      search.refresh();
+    }
+  }, [
+    admitted,
+    active,
+    query,
+    request,
+    scope,
+    search.isPending,
+    search.isSuccess,
+    search.error,
+    search.data,
+    search.refresh,
+  ]);
   const only = (symbols: GroupState): SymbolGroups => ({ symbols, explore: [] });
   if (!available) {
     return only({
@@ -219,14 +261,15 @@ function useSymbolGroups(target: ProjectSearchTarget, query: string | null): Sym
       message: m(msg("This connection cannot read project files.")),
     });
   }
-  if (search.error) {
+  if (active?.text !== query || active === null) return only({ status: "pending" });
+  const reading = search.data?.index?.state === "indexing";
+  if (search.error && !reading) {
     return only({
       status: "error",
       message: projectCodeErrorMessage(search.failure, m) ?? search.error,
     });
   }
-  // The text is part of the query's key, so an answer that is still filling in belongs to it.
-  const reading = search.data?.index?.state === "indexing";
+  // A failed follow-up does not erase the provisional matches from the same query.
   if (!search.data || (search.isPending && !reading)) return only({ status: "pending" });
   if (search.data.coverage.state === "unavailable") {
     return only({

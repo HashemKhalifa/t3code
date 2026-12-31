@@ -100,7 +100,7 @@ const queryProjectCode = Effect.fn("ProjectCode.request")(function* (input: Proj
 });
 
 // Reading a large checkout takes a few rounds. Far more means that it never settles.
-const MAX_SEARCH_ROUNDS = 12;
+export const MAX_SEARCH_ROUNDS = 12;
 
 /** A search can answer before every file is read. Shows that answer and asks for the rest. */
 const searchProjectCode = Effect.fn("ProjectCode.search")(function* (
@@ -132,15 +132,17 @@ export function createProjectCodeAtoms<R, E>(
     staleTimeMs: 30_000,
     execute: queryProjectCode,
   });
-  const createQuery = (label: string, idleTtlMs?: number) =>
+  const createQuery = (label: string, palette = false) =>
     createEnvironmentGuardedRpcQueryAtomFamily(runtime, {
       label,
-      ...(idleTtlMs === undefined ? {} : { idleTtlMs }),
+      ...(palette ? { idleTtlMs: 0 } : {}),
       tag: WS_METHODS.projectCodeQuery,
       staleTimeMs: 0,
       execute: Effect.fn("ProjectCode.query")(function* (input: ProjectCodeQueryInput, emit) {
-        if (input.query.operation === "search") latestSearch = input;
-        const result = yield* searchProjectCode(input, emit, () => latestSearch === input);
+        if (!palette && input.query.operation === "search") latestSearch = input;
+        const result = yield* palette
+          ? queryProjectCode(input)
+          : searchProjectCode(input, emit, () => latestSearch === input);
         if (result.index && input.query.operation !== "freshness") {
           const registry = yield* AtomRegistry.AtomRegistry;
           const { target } = yield* EnvironmentSupervisor.EnvironmentSupervisor;
@@ -164,8 +166,8 @@ export function createProjectCodeAtoms<R, E>(
   return {
     freshness,
     query: createQuery("project-code:query"),
-    // Typing abandons the previous palette query immediately; do not retain its running RPC.
-    paletteSearch: createQuery("project-code:palette-search", 0),
+    // Each palette request is one round. The palette decides whether the next round is still useful.
+    paletteSearch: createQuery("project-code:palette-search", true),
     fileHistory: createEnvironmentGuardedRpcQueryAtomFamily(runtime, {
       label: "project-code:file-history",
       tag: WS_METHODS.projectCodeFileHistory,

@@ -132,10 +132,10 @@ export function createProjectCodeAtoms<R, E>(
     staleTimeMs: 30_000,
     execute: queryProjectCode,
   });
-  return {
-    freshness,
-    query: createEnvironmentGuardedRpcQueryAtomFamily(runtime, {
-      label: "project-code:query",
+  const createQuery = (label: string, idleTtlMs?: number) =>
+    createEnvironmentGuardedRpcQueryAtomFamily(runtime, {
+      label,
+      ...(idleTtlMs === undefined ? {} : { idleTtlMs }),
       tag: WS_METHODS.projectCodeQuery,
       staleTimeMs: 0,
       execute: Effect.fn("ProjectCode.query")(function* (input: ProjectCodeQueryInput, emit) {
@@ -160,7 +160,12 @@ export function createProjectCodeAtoms<R, E>(
         }
         return result;
       }),
-    }),
+    });
+  return {
+    freshness,
+    query: createQuery("project-code:query"),
+    // Typing abandons the previous palette query immediately; do not retain its running RPC.
+    paletteSearch: createQuery("project-code:palette-search", 0),
     fileHistory: createEnvironmentGuardedRpcQueryAtomFamily(runtime, {
       label: "project-code:file-history",
       tag: WS_METHODS.projectCodeFileHistory,

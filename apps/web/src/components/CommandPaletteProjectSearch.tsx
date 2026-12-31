@@ -30,7 +30,8 @@ import { CommandPaletteResults } from "./CommandPaletteResults";
 import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindStore";
 import { useOpenCodeExplorer } from "./codeExplorer/openCodeExplorer";
 
-const SEARCH_DEBOUNCE_MS = 250;
+const CONVERSATION_SEARCH_DEBOUNCE_MS = 250;
+const SYMBOL_SEARCH_DEBOUNCE_MS = 16;
 const GROUP_LIMIT = 8;
 // The explorer is a second action on the best symbol matches, not a second result list.
 const EXPLORE_LIMIT = 3;
@@ -189,12 +190,12 @@ interface SymbolGroups {
 function useSymbolGroups(target: ProjectSearchTarget, query: string | null): SymbolGroups {
   const m = useMessages();
   const config = useAtomValue(serverEnvironment.configValueAtom(target.environmentId));
-  const canQuery = useAtomValue(projectCode.query.permissionAtom(target.environmentId));
+  const canQuery = useAtomValue(projectCode.paletteSearch.permissionAtom(target.environmentId));
   const openExplorer = useOpenCodeExplorer();
   const available = config?.environment.capabilities.projectCode === true;
   const search = useEnvironmentQuery(
     available && canQuery && query !== null
-      ? projectCode.query({
+      ? projectCode.paletteSearch({
           environmentId: target.environmentId,
           input: {
             projectId: target.projectId,
@@ -335,12 +336,14 @@ export function OpenProjectSearchPalette(props: {
   const [highlightedItemValue, setHighlightedItemValue] = useState<string | null>(null);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const normalized = query.trim();
-  const debounced = useDebouncedValue(normalized, SEARCH_DEBOUNCE_MS);
+  const conversationQuery = useDebouncedValue(normalized, CONVERSATION_SEARCH_DEBOUNCE_MS);
+  const symbolQuery = useDebouncedValue(normalized, SYMBOL_SEARCH_DEBOUNCE_MS);
   const searchable = normalized.length >= MIN_QUERY_LENGTH && normalized.length <= MAX_QUERY_LENGTH;
-  // Every group reads the same settled query; a newer keystroke drops both back to pending.
-  const settled = searchable && debounced === normalized ? normalized : null;
-  const conversations = useConversationGroup(props.target, settled);
-  const { symbols, explore } = useSymbolGroups(props.target, settled);
+  // A new keystroke removes old results immediately, while code lookup need not wait for history.
+  const settledConversation = searchable && conversationQuery === normalized ? normalized : null;
+  const settledSymbol = searchable && symbolQuery === normalized ? normalized : null;
+  const conversations = useConversationGroup(props.target, settledConversation);
+  const { symbols, explore } = useSymbolGroups(props.target, settledSymbol);
   const pending: GroupState = { status: "pending" };
   const groups = searchable
     ? [
@@ -348,17 +351,17 @@ export function OpenProjectSearchPalette(props: {
           "conversations",
           m(msg("Conversations")),
           <MessageSquareIcon className={ITEM_ICON_CLASS} />,
-          settled ? conversations : pending,
+          settledConversation ? conversations : pending,
           m,
         ),
         toGroup(
           "symbols",
           m(msg("Symbols")),
           <BracesIcon className={ITEM_ICON_CLASS} />,
-          settled ? symbols : pending,
+          settledSymbol ? symbols : pending,
           m,
         ),
-        ...(settled && explore.length > 0
+        ...(settledSymbol && explore.length > 0
           ? [{ value: "explore", label: m(msg("Code explorer")), items: explore }]
           : []),
       ]

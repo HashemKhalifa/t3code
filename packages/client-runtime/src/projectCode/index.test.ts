@@ -13,7 +13,9 @@ import type {
 } from "@t3tools/contracts/projectCode";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import type { ServerConfig } from "@t3tools/contracts/server";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -32,6 +34,7 @@ import {
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import { errorDisplayMessage } from "../errors/translatable.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { yieldToHostTimer } from "../platform/hostYield.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { createProjectCodeAtoms, needsCodePlugin, projectCodeIndexBadge } from "./index.ts";
 
@@ -69,9 +72,13 @@ const setup = Effect.fn("TestProjectCode.setup")(function* (
   queryFailure?: ProjectCodeError,
   generation?: () => number,
   states: Array<"indexing" | "partial"> = [],
+  holdSearch?: string,
 ) {
   const requests: ProjectCodeQueryInput[] = [];
   const historyRequests: ProjectFileHistoryInput[] = [];
+  const heldStarted = yield* Deferred.make<void>();
+  const heldInterrupted = yield* Deferred.make<void>();
+  const releaseNext = yield* Deferred.make<void>();
   const rpcSession = {
     initialConfig: Effect.succeed({
       environment: {
@@ -97,9 +104,18 @@ const setup = Effect.fn("TestProjectCode.setup")(function* (
             ...(generation && { index: { generation: generation() } }),
           };
         }).pipe(
-          Effect.andThen((reply) =>
-            queryFailure ? Effect.fail(queryFailure) : Effect.succeed(reply),
-          ),
+          Effect.andThen((reply) => {
+            if (request.query.operation === "search" && request.query.text === holdSearch) {
+              return Deferred.succeed(heldStarted, undefined).pipe(
+                Effect.andThen(Effect.never),
+                Effect.onInterrupt(() => Deferred.succeed(heldInterrupted, undefined)),
+              );
+            }
+            if (request.query.operation === "search" && holdSearch !== undefined) {
+              return Deferred.await(releaseNext).pipe(Effect.as(reply));
+            }
+            return queryFailure ? Effect.fail(queryFailure) : Effect.succeed(reply);
+          }),
         ),
     },
   } as unknown as RpcSession;
@@ -142,6 +158,9 @@ const setup = Effect.fn("TestProjectCode.setup")(function* (
     registry,
     requests,
     historyRequests,
+    heldStarted,
+    heldInterrupted,
+    releaseNext,
   };
 });
 
@@ -208,6 +227,36 @@ describe("project code atoms", () => {
     ),
   );
 
+  it.effect("checks the filesystem grant for transient palette searches", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { atoms, registry, requests } = yield* setup();
+        const sessionAtom = sessions(target.environmentId);
+        const releaseSession = registry.mount(sessionAtom);
+        yield* Effect.addFinalizer(() => Effect.sync(releaseSession));
+        registry.set(sessionAtom, AsyncResult.success(session([])));
+        const query = atoms.paletteSearch({
+          environmentId: target.environmentId,
+          input: { projectId: input.projectId, query: { operation: "search", text: "needle" } },
+        });
+        expect(registry.get(atoms.paletteSearch.permissionAtom(target.environmentId))).toBe(false);
+        const denied = yield* AtomRegistry.getResult(registry, query, {
+          suspendOnWaiting: true,
+        }).pipe(Effect.flip);
+        expect(denied).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+        expect(requests).toEqual([]);
+        registry.set(sessionAtom, AsyncResult.success(session([AuthFilesystemReadScope])));
+        expect(registry.get(atoms.paletteSearch.permissionAtom(target.environmentId))).toBe(true);
+        registry.refresh(query);
+        const answered = yield* AtomRegistry.getResult(registry, query, { suspendOnWaiting: true });
+        expect(answered).toEqual({ operation: "search" });
+        expect(requests).toEqual([
+          { projectId: input.projectId, query: { operation: "search", text: "needle" } },
+        ]);
+      }),
+    ),
+  );
+
   it.effect("shows what a search found while the checkout is still being read", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -262,6 +311,49 @@ describe("project code atoms", () => {
         yield* AtomRegistry.getResult(registry, search("older"), { suspendOnWaiting: true });
         yield* AtomRegistry.getResult(registry, newer, { suspendOnWaiting: true });
         unsubscribe();
+        expect(requests.map(({ query }) => "text" in query && query.text)).toEqual([
+          "older",
+          "newer",
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("interrupts an abandoned palette request and settles the current query", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { atoms, registry, requests, heldStarted, heldInterrupted, releaseNext } =
+          yield* setup(true, undefined, undefined, [], "older");
+        const sessionAtom = sessions(target.environmentId);
+        const releaseSession = registry.mount(sessionAtom);
+        yield* Effect.addFinalizer(() => Effect.sync(releaseSession));
+        registry.set(sessionAtom, AsyncResult.success(session([AuthFilesystemReadScope])));
+        const search = (text: string) =>
+          atoms.paletteSearch({
+            environmentId: target.environmentId,
+            input: { projectId: input.projectId, query: { operation: "search", text } },
+          });
+        const unsubscribe = registry.subscribe(search("older"), () => {}, { immediate: true });
+        yield* Deferred.await(heldStarted);
+        unsubscribe();
+        const current = search("newer");
+        const settled = yield* Deferred.make<void>();
+        const releaseCurrent = registry.subscribe(
+          current,
+          (result) => {
+            if (AsyncResult.isSuccess(result) && !result.waiting)
+              Deferred.doneUnsafe(settled, Exit.void);
+          },
+          { immediate: true },
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(releaseCurrent));
+        // Atom release runs on the host scheduler, not Effect's test clock.
+        for (let turn = 0; turn < 8 && !(yield* Deferred.isDone(heldInterrupted)); turn++) {
+          yield* yieldToHostTimer;
+        }
+        expect(yield* Deferred.isDone(heldInterrupted)).toBe(true);
+        yield* Deferred.succeed(releaseNext, undefined);
+        yield* Deferred.await(settled);
         expect(requests.map(({ query }) => "text" in query && query.text)).toEqual([
           "older",
           "newer",

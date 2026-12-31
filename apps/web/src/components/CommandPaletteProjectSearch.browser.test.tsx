@@ -11,7 +11,7 @@ import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { expect, it, rs } from "@rstest/core";
 
-import { render } from "../../test/render";
+import { act, fakeTimers, render } from "../../test/render";
 
 const state = rs.hoisted(() => ({
   queries: [] as Array<{ kind: string; input: unknown }>,
@@ -140,7 +140,7 @@ rs.mock(
   () =>
     ({
       projectCode: {
-        query: Object.assign(
+        paletteSearch: Object.assign(
           (target: { input: unknown }) => {
             state.queries.push({ kind: "symbols", input: target.input });
             return Atom.make(
@@ -273,4 +273,40 @@ it("opens a symbol while the rest of the checkout is still being read", async ()
     .toBeVisible();
   await screen.getByText("function · src/auth.ts:42").click();
   expect(setOpen).toHaveBeenCalledWith(false);
+});
+
+it("dispatches current symbols within one typing frame without starting conversation search", async () => {
+  const { registry, setOpen } = setup();
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <OpenProjectSearchPalette target={target} setOpen={setOpen} />
+    </RegistryContext.Provider>,
+    { router: "/env/thread-a" },
+  );
+  using _timers = fakeTimers();
+  await screen.getByRole("combobox").fill("re");
+  await screen.getByRole("combobox").fill("ref");
+  await screen.getByRole("combobox").fill("refresh token");
+  expect(state.queries).toHaveLength(0);
+  await act(() => rs.advanceTimersByTimeAsync(16));
+  expect(state.queries).toEqual([
+    {
+      kind: "symbols",
+      input: {
+        projectId: target.projectId,
+        threadId: target.serverThreadId,
+        query: { operation: "search", text: "refresh token", limit: 8 },
+      },
+    },
+  ]);
+  expect(within(screen.container).getByText("function · src/auth.ts:42")).toBeTruthy();
+  await screen.getByRole("combobox").fill("replacement");
+  expect(within(screen.container).queryByText("function · src/auth.ts:42")).toBeNull();
+  await act(() => rs.advanceTimersByTimeAsync(16));
+  expect(state.queries.filter(({ kind }) => kind === "conversations")).toHaveLength(0);
+  expect(state.queries.at(-1)?.input).toMatchObject({
+    query: { operation: "search", text: "replacement" },
+  });
+  await act(() => rs.advanceTimersByTimeAsync(234));
+  expect(state.queries.filter(({ kind }) => kind === "conversations")).toHaveLength(1);
 });
